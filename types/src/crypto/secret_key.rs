@@ -2,6 +2,7 @@ use std::{fmt::Display, str::FromStr, sync::LazyLock};
 
 use ed25519_dalek::ed25519::signature::SignerMut;
 use ml_dsa::signature::Signer as MlDsaSigner;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     CryptoHash, PublicKey, Signature,
@@ -202,10 +203,11 @@ impl MlDsa65SecretKey {
     /// The seed must come from a cryptographically secure random source.
     #[allow(deprecated)] // `to_expanded` is the only way to get the NEAR key encoding.
     pub fn from_seed(seed: &[u8; ML_DSA_65_SEED_LENGTH]) -> Self {
-        let signing_key =
-            ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa65>::from_seed(&ml_dsa::Seed::from(*seed));
+        let seed = Zeroizing::new(ml_dsa::Seed::from(*seed));
+        let signing_key = ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa65>::from_seed(&seed);
+        let expanded = Zeroizing::new(signing_key.to_expanded());
         let mut bytes = Box::new([0u8; ML_DSA_65_SECRET_KEY_LENGTH]);
-        bytes.copy_from_slice(signing_key.to_expanded().as_slice());
+        bytes.copy_from_slice(expanded.as_slice());
         Self(bytes)
     }
 
@@ -213,7 +215,9 @@ impl MlDsa65SecretKey {
     /// constructor, so this cannot panic.
     #[allow(deprecated)] // `from_expanded` is the only way to read the NEAR key encoding.
     fn signing_key(&self) -> ml_dsa::ExpandedSigningKey<ml_dsa::MlDsa65> {
-        let bytes = ml_dsa::ExpandedSigningKeyBytes::<ml_dsa::MlDsa65>::from(*self.0);
+        let bytes = Zeroizing::new(ml_dsa::ExpandedSigningKeyBytes::<ml_dsa::MlDsa65>::from(
+            *self.0,
+        ));
         ml_dsa::ExpandedSigningKey::from_expanded(&bytes)
     }
 
@@ -250,6 +254,7 @@ impl TryFrom<&[u8]> for MlDsa65SecretKey {
         let bytes: [u8; ML_DSA_65_SECRET_KEY_LENGTH] = data
             .try_into()
             .map_err(|_| DataConversionError::IncorrectLength(data.len()))?;
+        let bytes = Zeroizing::new(bytes);
 
         let packed_secret_vectors = &bytes
             [ML_DSA_65_SK_S1_S2_OFFSET..ML_DSA_65_SK_S1_S2_OFFSET + ML_DSA_65_SK_S1_S2_LENGTH];
@@ -263,8 +268,8 @@ impl TryFrom<&[u8]> for MlDsa65SecretKey {
             ));
         }
 
-        let secret_key = Self(Box::new(bytes));
-        let signing_key = secret_key.signing_key();
+        let key = Self(Box::new(*bytes));
+        let signing_key = key.signing_key();
         let verifying_key = signing_key.verifying_key();
         let is_consistent = (0..ML_DSA_65_SELF_TEST_ROUNDS).all(|round| {
             let message = [
@@ -280,7 +285,13 @@ impl TryFrom<&[u8]> for MlDsa65SecretKey {
                 "secret key is not internally consistent".to_owned(),
             ));
         }
-        Ok(secret_key)
+        Ok(key)
+    }
+}
+
+impl Drop for MlDsa65SecretKey {
+    fn drop(&mut self) {
+        self.0.zeroize();
     }
 }
 
@@ -463,6 +474,14 @@ mod tests {
         let debug = format!("{secret_key:?}");
         assert!(debug.contains("redacted"));
         assert!(!debug.contains(&secret_key.to_string()[10..30]));
+    }
+
+    #[test]
+    fn test_ml_dsa_65_secret_key_zeroize() {
+        let mut key = MlDsa65SecretKey::from_seed(&[7; ML_DSA_65_SEED_LENGTH]);
+        assert!(key.0.iter().any(|byte| *byte != 0));
+        key.0.zeroize();
+        assert!(key.0.iter().all(|byte| *byte == 0));
     }
 
     #[test]
